@@ -288,37 +288,442 @@ pub use crate::core::{aegixpass_generator, AegixPassError, Preset};
 
 ## 4. 算法核心流程
 
-根据 `ALGORITHM.md` 文档，AegixPass 的密码生成流程如下：
+根据 `ALGORITHM.md` 文档，AegixPass 的密码生成流程如下。为了更直观地理解，我将为每个阶段提供详细的伪代码实现。
+
+### 核心伪代码：主生成函数
+
+```
+FUNCTION aegixpass_generator(password_source, distinguish_key, preset) RETURNS String
+    // 阶段 A：输入验证
+    CALL validate_inputs(password_source, distinguish_key, preset)
+    
+    // 阶段 B：生成主种子
+    master_seed = CALL generate_master_seed(password_source, distinguish_key, preset)
+    
+    // 阶段 A 补充验证：检查字符集分组数量限制
+    max_groups = LENGTH(master_seed) / 4  // 每个分组需要4字节
+    IF LENGTH(preset.charsets) > max_groups THEN
+        THROW Error("Too many charset groups")
+    END IF
+    
+    // 阶段 C：保证每个字符集至少出现一次
+    final_password_chars = EMPTY ARRAY
+    FOR EACH i, charset_group IN preset.charsets WITH INDEX
+        start_index = i * 4
+        end_index = start_index + 4
+        chunk = master_seed[start_index:end_index]  // 4字节
+        index_seed = CONVERT_CHUNK_TO_U32_LE(chunk)  // 小端序转换
+        char_index = index_seed MOD LENGTH(charset_group)
+        selected_char = charset_group[char_index]
+        ADD selected_char TO final_password_chars
+    END FOR
+    
+    // 创建 RNG 实例（用于阶段 D 和 E）
+    rng = CALL create_rng_from_seed(master_seed, preset.rng_algorithm)
+    
+    // 阶段 D：填充密码剩余长度
+    remaining_len = preset.length - LENGTH(final_password_chars)
+    IF remaining_len > 0 THEN
+        // 合并所有字符集为一个大字符池
+        combined_charset = CONCATENATE ALL preset.charsets
+        combined_len = LENGTH(combined_charset)
+        
+        FOR i FROM 0 TO remaining_len - 1
+            // 使用无偏范围随机数选择字符
+            j = CALL secure_random_range_u32(rng, combined_len)
+            selected_char = combined_charset[j]
+            ADD selected_char TO final_password_chars
+        END FOR
+    END IF
+    
+    // 阶段 E：最终整体洗牌（Fisher-Yates 算法）
+    n = LENGTH(final_password_chars)
+    FOR i FROM n-1 DOWN TO 1
+        // 生成 [0, i] 范围内的随机索引
+        j = CALL secure_random_range_u32(rng, i+1)
+        // 交换位置 i 和 j 的字符
+        SWAP final_password_chars[i] AND final_password_chars[j]
+    END FOR
+    
+    // 阶段 F：组合并返回结果
+    RETURN CONVERT_ARRAY_TO_STRING(final_password_chars)
+END FUNCTION
+```
 
 ### 阶段 A：输入验证
-- 非空验证：确保主密码和区分密钥均不为空
-- 长度验证：确保密码长度大于等于字符集分组数量
-- 字符集验证：确保每个字符集分组至少包含一个字符
+
+**功能描述**：确保所有输入参数有效，避免生成不安全或无效的密码。
+
+**伪代码实现**：
+```
+FUNCTION validate_inputs(password_source, distinguish_key, preset)
+    // 非空验证
+    IF password_source IS EMPTY OR distinguish_key IS EMPTY THEN
+        THROW Error("Master password and distinguish key cannot be empty")
+    END IF
+    
+    // 长度验证：确保密码长度至少等于字符集分组数量
+    // 因为每个分组至少需要一个字符
+    IF preset.length < LENGTH(preset.charsets) THEN
+        THROW Error("Password length is too short to include all charset groups")
+    END IF
+    
+    // 字符集验证：确保每个字符集分组都不为空
+    FOR EACH charset IN preset.charsets
+        IF charset IS EMPTY THEN
+            THROW Error("All charset groups must contain at least one character")
+        END IF
+    END FOR
+END FUNCTION
+```
+
+**验证逻辑说明**：
+1. **非空验证**：主密码和区分密钥是核心输入，不能为空
+2. **长度验证**：密码长度必须至少等于字符集分组数量，因为每个分组需要至少一个字符
+3. **字符集验证**：空字符集分组会导致索引错误，必须提前检查
 
 ### 阶段 B：生成主种子
-1. 拼接所有输入参数为格式固定的字符串
-2. 根据哈希算法类型处理：
-   - 快哈希：直接哈希拼接字符串
-   - 慢哈希：使用 platformId 作为盐值，执行内存困难型密钥派生
-3. 得到 32 字节的主种子
+
+**功能描述**：根据所有输入参数生成一个 32 字节的确定性主种子，作为后续所有伪随机操作的唯一来源。
+
+**伪代码实现**：
+```
+FUNCTION generate_master_seed(password_source, distinguish_key, preset) RETURNS [u8; 32]
+    // 步骤 1：拼接所有输入参数为固定格式的字符串
+    // 格式："AegixPass_V{version}:{platform_id}:{length}:{password_source}:{distinguish_key}:{charsets_json}"
+    input_data = FORMAT(
+        "AegixPass_V{}:{}:{}:{}:{}:{}",
+        preset.version,
+        preset.platform_id,
+        preset.length,
+        password_source,
+        distinguish_key,
+        TO_JSON_STRING(preset.charsets)
+    )
+    
+    // 步骤 2：根据哈希算法类型处理
+    SELECT preset.hash_algorithm
+        CASE "sha256"
+            // 快哈希：直接对输入数据进行 SHA-256 哈希
+            RETURN SHA256_HASH(input_data)
+            
+        CASE "blake3"
+            // 快哈希：直接对输入数据进行 Blake3 哈希
+            RETURN BLAKE3_HASH(input_data)
+            
+        CASE "sha3_256"
+            // 快哈希：直接对输入数据进行 SHA3-256 哈希
+            RETURN SHA3_256_HASH(input_data)
+            
+        CASE "argon2id"
+            // 慢哈希：内存困难型算法，需要额外的盐值
+            // 生成确定性盐值：使用 platform_id 的 SHA-256 哈希
+            salt = SHA256_HASH(preset.platform_id)
+            
+            // 设置 Argon2id 参数
+            // m_cost: 内存成本 (19456 KB = 19 MiB)
+            // t_cost: 时间成本 (2 次迭代)
+            // p_cost: 并行度 (1 个线程)
+            argon2_params = {
+                m_cost: 19456,
+                t_cost: 2,
+                p_cost: 1,
+                output_len: 32
+            }
+            
+            // 执行 Argon2id 密钥派生
+            RETURN ARGON2ID_HASH(input_data, salt, argon2_params)
+            
+        CASE "scrypt"
+            // 慢哈希：另一种内存困难型算法
+            // 生成确定性盐值：使用 platform_id 的 SHA-256 哈希
+            salt = SHA256_HASH(preset.platform_id)
+            
+            // 设置 Scrypt 参数
+            // N: CPU/内存成本参数 (2^15 = 32768)
+            // r: 块大小 (8)
+            // p: 并行化参数 (1)
+            scrypt_params = {
+                N: 32768,
+                r: 8,
+                p: 1,
+                output_len: 32
+            }
+            
+            // 执行 Scrypt 密钥派生
+            RETURN SCRYPT_HASH(input_data, salt, scrypt_params)
+    END SELECT
+END FUNCTION
+```
+
+**关键设计说明**：
+1. **输入拼接**：所有参数（包括字符集的 JSON 表示）都被拼接到一个字符串中，确保任何参数的变化都会影响最终种子
+2. **快哈希 vs 慢哈希**：
+   - **快哈希**（SHA256、Blake3、SHA3_256）：计算速度快，适合对性能敏感的场景
+   - **慢哈希**（Argon2id、Scrypt）：内存困难型算法，计算成本高，大幅增加暴力破解的难度
+3. **确定性盐值**：慢哈希需要盐值，但为了保持确定性，使用 `platform_id` 的哈希作为盐值
 
 ### 阶段 C：保证每个字符集至少出现一次
-- 将主种子按 4 字节分割
-- 为每个字符集分组选择一个字符
-- 确保密码包含所有指定字符集的字符
+
+**功能描述**：从每个字符集分组中确定性地选择一个字符，确保最终密码包含所有指定字符集的字符。
+
+**伪代码实现**：
+```
+FUNCTION select_guaranteed_chars(master_seed, charsets) RETURNS ARRAY OF CHAR
+    guaranteed_chars = EMPTY ARRAY
+    chunk_size = 4  // 每个字符集分配4字节种子
+    
+    FOR EACH i, charset IN charsets WITH INDEX
+        // 计算当前字符集对应的种子块位置
+        start = i * chunk_size
+        end = start + chunk_size
+        
+        // 提取4字节的种子块
+        seed_chunk = master_seed[start:end]
+        
+        // 将4字节转换为32位无符号整数（小端序）
+        // 小端序：低字节在前，高字节在后
+        index_seed = 
+            (seed_chunk[0] << 0) |
+            (seed_chunk[1] << 8) |
+            (seed_chunk[2] << 16) |
+            (seed_chunk[3] << 24)
+        
+        // 使用取模运算选择字符索引
+        // 注意：这里使用简单取模，因为种子本身已经是哈希结果，分布均匀
+        charset_len = LENGTH(charset)
+        char_index = index_seed MOD charset_len
+        
+        // 选择并添加字符
+        selected_char = charset[char_index]
+        ADD selected_char TO guaranteed_chars
+    END FOR
+    
+    RETURN guaranteed_chars
+END FUNCTION
+```
+
+**实现原理**：
+1. **种子分割**：32 字节的主种子被分割为 8 个 4 字节的块（32 ÷ 4 = 8）
+2. **字符集数量限制**：由于只有 8 个种子块，字符集分组数量不能超过 8 个
+3. **小端序转换**：为了跨平台一致性，使用小端序将 4 字节转换为 32 位整数
+4. **索引计算**：使用简单的取模运算从字符集中选择字符
 
 ### 阶段 D：填充密码剩余长度
-- 使用主种子初始化 RNG
-- 合并所有字符集为一个大字符池
-- 使用无偏范围随机数填充剩余长度
+
+**功能描述**：使用确定性随机数生成器（RNG）从合并的字符池中选择字符，填充密码至指定长度。
+
+**伪代码实现**：
+```
+// 首先，实现无偏范围随机数生成器（拒绝采样法）
+FUNCTION secure_random_range_u32(rng, max) RETURNS u32
+    // max 是范围的上限（不包含），返回值范围是 [0, max)
+    
+    // 计算最大无偏区域
+    // 原理：u32::MAX + 1 可能不是 max 的整数倍
+    // 简单取模会导致小范围的值被选中的概率更高
+    // 拒绝采样法通过只使用无偏区域来避免这个问题
+    
+    // 计算可以被 max 整除的最大区域
+    range = max
+    zone = u32::MAX - (u32::MAX % range)
+    
+    // 循环直到生成一个在无偏区域内的随机数
+    LOOP
+        // 从 RNG 生成一个 32 位随机数
+        v = rng.next_u32()
+        
+        // 检查是否在无偏区域内
+        IF v < zone THEN
+            // 在无偏区域内，可以安全地使用取模
+            RETURN v % range
+        END IF
+        // 否则，拒绝这个随机数，重新生成
+    END LOOP
+END FUNCTION
+
+// 然后，实现填充逻辑
+FUNCTION fill_remaining_length(rng, preset, current_length) RETURNS ARRAY OF CHAR
+    remaining_chars = EMPTY ARRAY
+    remaining_len = preset.length - current_length
+    
+    IF remaining_len <= 0 THEN
+        RETURN remaining_chars
+    END IF
+    
+    // 合并所有字符集为一个大字符池
+    combined_charset = ""
+    FOR EACH charset IN preset.charsets
+        combined_charset = combined_charset + charset
+    END FOR
+    
+    combined_len = LENGTH(combined_charset)
+    
+    // 循环填充剩余长度
+    FOR i FROM 0 TO remaining_len - 1
+        // 使用无偏范围随机数选择字符索引
+        char_index = CALL secure_random_range_u32(rng, combined_len)
+        selected_char = combined_charset[char_index]
+        ADD selected_char TO remaining_chars
+    END FOR
+    
+    RETURN remaining_chars
+END FUNCTION
+```
+
+**关键技术点**：
+1. **无偏范围随机数**：
+   - 简单取模运算会导致分布偏差
+   - 拒绝采样法通过只使用无偏区域来确保每个值被选中的概率完全相等
+   - 虽然可能需要多次尝试，但对于密码生成这种小范围选择，性能影响可以忽略
+
+2. **确定性 RNG**：
+   - 使用主种子初始化 RNG（如 ChaCha20）
+   - RNG 的所有参数（如 nonce）都严格固定，确保跨平台一致性
+   - 后续的所有"随机"操作都完全由主种子决定
 
 ### 阶段 E：最终整体洗牌
-- 使用 Fisher-Yates 算法对密码数组进行洗牌
-- 消除保证性字符的位置可预测性
+
+**功能描述**：使用 Fisher-Yates 算法对密码数组进行洗牌，消除阶段 C 中保证性字符的位置可预测性。
+
+**伪代码实现**：
+```
+// Fisher-Yates 洗牌算法（从后向前遍历）
+FUNCTION fisher_yates_shuffle(rng, array)
+    n = LENGTH(array)
+    
+    // 从最后一个元素开始，向前遍历
+    FOR i FROM n-1 DOWN TO 1
+        // 生成 [0, i] 范围内的随机索引
+        // 注意：范围是包含 i 的，所以上限是 i+1
+        j = CALL secure_random_range_u32(rng, i+1)
+        
+        // 交换位置 i 和 j 的元素
+        temp = array[i]
+        array[i] = array[j]
+        array[j] = temp
+    END FOR
+END FUNCTION
+```
+
+**算法优势**：
+1. **确定性**：使用相同的 RNG 流，洗牌结果完全确定
+2. **无偏**：结合无偏范围随机数，确保每种排列的概率相等
+3. **高效**：时间复杂度为 O(n)，空间复杂度为 O(1)
+4. **位置不可预测**：阶段 C 中保证性字符的位置被完全打乱
+
+**为什么从后向前遍历？**：
+- 从后向前遍历可以确保每个位置的元素都有平等的机会被交换到任何位置
+- 如果从前向后遍历，前面的元素会被锁定，导致分布偏差
 
 ### 阶段 F：组合并返回
-- 将字符数组组合成字符串
-- 返回生成的密码
+
+**功能描述**：将字符数组组合成最终的密码字符串。
+
+**伪代码实现**：
+```
+FUNCTION array_to_string(char_array) RETURNS String
+    result = ""
+    FOR EACH char IN char_array
+        result = result + char
+    END FOR
+    RETURN result
+END FUNCTION
+```
+
+### 辅助函数伪代码
+
+#### 创建 RNG 实例
+```
+FUNCTION create_rng_from_seed(seed, rng_algorithm) RETURNS RNG
+    SELECT rng_algorithm
+        CASE "chaCha20"
+            // 使用 ChaCha20 算法
+            // 注意：nonce 固定为 12 字节的全零数组，确保确定性
+            RETURN ChaCha20Rng::from_seed(seed)
+            
+        CASE "hc128"
+            // 使用 HC128 算法
+            RETURN Hc128Rng::from_seed(seed)
+    END SELECT
+END FUNCTION
+```
+
+#### 哈希函数接口（示意）
+```
+// SHA-256 哈希
+FUNCTION SHA256_HASH(data) RETURNS [u8; 32]
+    // 实现：使用 sha2 库的 Sha256 算法
+    return Sha256::digest(data.as_bytes())
+END FUNCTION
+
+// Blake3 哈希
+FUNCTION BLAKE3_HASH(data) RETURNS [u8; 32]
+    // 实现：使用 blake3 库
+    return blake3::hash(data.as_bytes())
+END FUNCTION
+
+// SHA3-256 哈希
+FUNCTION SHA3_256_HASH(data) RETURNS [u8; 32]
+    // 实现：使用 sha3 库的 Sha3_256 算法
+    return Sha3_256::digest(data.as_bytes())
+END FUNCTION
+
+// Argon2id 密钥派生
+FUNCTION ARGON2ID_HASH(data, salt, params) RETURNS [u8; 32]
+    // 实现：使用 argon2 库
+    // 创建 Argon2 实例
+    argon2 = Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(params.m_cost, params.t_cost, params.p_cost, Some(params.output_len))
+    )
+    
+    // 执行密钥派生
+    output = [0u8; 32]
+    argon2.hash_password_into(data.as_bytes(), &salt, &mut output)
+    
+    return output
+END FUNCTION
+
+// Scrypt 密钥派生
+FUNCTION SCRYPT_HASH(data, salt, params) RETURNS [u8; 32]
+    // 实现：使用 scrypt 库
+    // 创建 Scrypt 参数
+    scrypt_params = ScryptParams::new(
+        log2(params.N),  // log2(N)
+        params.r,         // r
+        params.p,         // p
+        params.output_len // 输出长度
+    )
+    
+    // 执行密钥派生
+    output = [0u8; 32]
+    scrypt(data.as_bytes(), &salt, &scrypt_params, &mut output)
+    
+    return output
+END FUNCTION
+```
+
+### 完整算法流程总结
+
+通过以上伪代码，我们可以看到 AegixPass 的密码生成流程是一个高度结构化、确定性的过程：
+
+1. **输入验证**：确保所有参数有效
+2. **主种子生成**：将所有输入转换为一个 32 字节的确定性种子
+3. **保证性字符选择**：从每个字符集选择至少一个字符
+4. **剩余长度填充**：使用确定性 RNG 填充密码至指定长度
+5. **整体洗牌**：消除保证性字符的位置可预测性
+6. **结果返回**：组合成最终密码字符串
+
+**核心设计理念**：
+- **确定性**：所有"随机"操作都源自主种子，相同输入始终生成相同密码
+- **不可逆性**：使用单向哈希函数，无法从密码反推主密码
+- **抗碰撞性**：输入的微小变化会导致输出的巨大变化
+- **复杂度保证**：确保密码包含所有指定字符集的字符
+- **无偏性**：使用拒绝采样法确保随机数分布均匀
+
+这种设计使得 AegixPass 既安全又实用，用户只需要记住一个主密码，就可以为不同服务生成唯一的、高强度的密码。
 
 ## 5. 配置文件格式
 
