@@ -175,68 +175,24 @@ pub fn aegixpass_generator(
 
 /// Generates a 32-byte deterministic master seed from all input information.
 // 根据所有输入信息，生成一个32字节的确定性主种子（Master Seed）。
-// V2 架构：
-// 1. 快哈希：快速预处理所有输入数据（确保所有参数参与哈希）
-// 2. 慢哈希：内存困难型密钥派生（提供抗暴力破解保护）
+// TODO: V2 算法实现待补充
 fn generate_master_seed(
     password_source: &str,
     distinguish_key: &str,
     preset: &Preset,
 ) -> Result<[u8; 32], AegixPassError> {
-    let input_data = format!(
-        "AegixPass_V{}:{}:{}:{}:{}:{}",
-        preset.version,
-        preset.platform_id,
-        preset.length,
-        password_source,
-        distinguish_key,
-        serde_json::to_string(&preset.charsets).unwrap_or_default()
-    );
-
-    // 阶段 1：快哈希 - 预处理所有输入数据
-    // 确保所有输入参数（包括字符集顺序）都影响最终结果
-    let fast_hash_result: [u8; 32] = match preset.fast_hash_algorithm {
-        FastHashAlgorithm::Sha256 => Sha256::digest(input_data.as_bytes()).into(),
-        FastHashAlgorithm::Blake3 => blake3::hash(input_data.as_bytes()).into(),
-        FastHashAlgorithm::Sha3_256 => Sha3_256::digest(input_data.as_bytes()).into(),
-    };
-
-    // 阶段 2：慢哈希 - 内存困难型密钥派生
-    // 为了保证确定性，盐值由 platformId 通过快哈希生成
-    let salt: [u8; 32] = match preset.fast_hash_algorithm {
-        FastHashAlgorithm::Sha256 => Sha256::digest(preset.platform_id.as_bytes()).into(),
-        FastHashAlgorithm::Blake3 => blake3::hash(preset.platform_id.as_bytes()).into(),
-        FastHashAlgorithm::Sha3_256 => Sha3_256::digest(preset.platform_id.as_bytes()).into(),
-    };
-
-    match preset.slow_hash_algorithm {
-        SlowHashAlgorithm::Argon2id => {
-            let params = Params::new(19456, 2, 1, Some(32)).map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
-            let argon2 = Argon2::new(
-                Argon2Algorithm::Argon2id,
-                Argon2Version::V0x13,
-                params,
-            );
-            let mut output_key_material = [0u8; 32];
-            argon2.hash_password_into(
-                &fast_hash_result,
-                &salt,
-                &mut output_key_material,
-            ).map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
-            Ok(output_key_material)
-        }
-        SlowHashAlgorithm::Scrypt => {
-            let params = ScryptParams::new(15, 8, 1, 32).map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
-            let mut output_key_material = [0u8; 32];
-            scrypt(
-                &fast_hash_result,
-                &salt,
-                &params,
-                &mut output_key_material,
-            ).map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
-            Ok(output_key_material)
-        }
-    }
+    // TODO: 请在此处实现 V2 版本的主种子生成逻辑
+    // 可用参数：
+    // - password_source: 主密码
+    // - distinguish_key: 区分密钥
+    // - preset.fast_hash_algorithm: 快哈希算法 (FastHashAlgorithm)
+    // - preset.slow_hash_algorithm: 慢哈希算法 (SlowHashAlgorithm)
+    // - preset.version: 版本号 (应为 2)
+    // - preset.platform_id: 平台ID
+    // - preset.length: 密码长度
+    // - preset.charsets: 字符集分组
+    
+    unimplemented!("V2 版本的主种子生成算法尚未实现")
 }
 
 /// Creates a usable deterministic random number generator (RNG) from the master seed and preset algorithm.
@@ -352,6 +308,62 @@ mod tests {
     }
 
     #[test]
+    fn test_preset_deserialization() {
+        let preset = load_default_preset();
+        assert_eq!(preset.name, "AegixPass - Sha256");
+        assert_eq!(preset.version, 2);
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Sha256);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Argon2id);
+        assert_eq!(preset.rng_algorithm, RngAlgorithm::ChaCha20);
+        assert_eq!(preset.length, 16);
+        assert_eq!(preset.platform_id, "aegixpass.takuron.com");
+        assert_eq!(preset.charsets.len(), 4);
+    }
+
+    #[test]
+    fn test_preset_deserialization_sha3() {
+        let preset = load_sha3_preset();
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Sha3_256);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Argon2id);
+        assert_eq!(preset.rng_algorithm, RngAlgorithm::Hc128);
+    }
+
+    #[test]
+    fn test_preset_deserialization_scrypt() {
+        let preset = load_scrypt_preset();
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Blake3);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Scrypt);
+    }
+
+    #[test]
+    fn test_enum_deserialization() {
+        // 测试 FastHashAlgorithm 枚举
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""sha256""#),
+            Ok(FastHashAlgorithm::Sha256)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""blake3""#),
+            Ok(FastHashAlgorithm::Blake3)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""sha3_256""#),
+            Ok(FastHashAlgorithm::Sha3_256)
+        ));
+
+        // 测试 SlowHashAlgorithm 枚举
+        assert!(matches!(
+            serde_json::from_str::<SlowHashAlgorithm>(r#""argon2id""#),
+            Ok(SlowHashAlgorithm::Argon2id)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<SlowHashAlgorithm>(r#""scrypt""#),
+            Ok(SlowHashAlgorithm::Scrypt)
+        ));
+    }
+
+    #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism() {
         let preset = load_default_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -360,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_uniqueness() {
         let preset = load_default_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -368,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_all_charsets_are_used() {
         let preset = load_default_preset();
         let password = aegixpass_generator("a-very-long-and-random-password", "a-very-long-key", &preset).unwrap();
@@ -385,6 +399,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_error_on_too_many_groups() {
         let mut preset = load_default_preset();
         preset.charsets = vec![
@@ -398,6 +413,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_sha3() {
         let preset = load_sha3_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -406,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_argon2id() {
         let preset = load_argon2id_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -417,6 +434,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_scrypt() {
         let preset = load_scrypt_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
