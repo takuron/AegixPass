@@ -63,8 +63,6 @@ pub enum AegixPassError {
     EmptyCharset,
     #[error("Failed to parse the preset JSON: {0}")]
     PresetParseError(String),
-    #[error("The number of charset groups ({0}) is too large; this algorithm supports a maximum of {1} groups.")]
-    TooManyCharsetGroups(usize, usize),
     #[error("Argon2 hashing failed: {0}")]
     Argon2Error(String),
     #[error("Scrypt hashing failed: {0}")]
@@ -118,35 +116,17 @@ pub fn aegixpass_generator(
     // --- (阶段 B) 生成核心种子 ---
     let master_seed = generate_master_seed(password_source, distinguish_key, preset)?;
 
-    // --- (Stage A) Input Validation (Supplemental) ---
-    // --- (阶段 A) 输入验证 (补充) ---
-    const CHUNK_SIZE: usize = 4; // Number of seed bytes allocated for each charset.
-    // 为每个字符集分配的种子字节数
-    let max_groups: usize = master_seed.len() / CHUNK_SIZE;
-    if preset.charsets.len() > max_groups {
-        return Err(AegixPassError::TooManyCharsetGroups(
-            preset.charsets.len(),
-            max_groups,
-        ));
-    }
-
-    // --- (Stage C) Ensure at least one character from each charset is included (Enhanced Security Version) ---
-    // --- (阶段 C) 保证每个字符集至少出现一次 (安全增强版) ---
-    let mut final_password_chars: Vec<char> = Vec::with_capacity(preset.length);
-    for (i, charset_group) in preset.charsets.iter().enumerate() {
-        let start_index = i * CHUNK_SIZE;
-        let end_index = start_index + CHUNK_SIZE;
-        let chunk: [u8; CHUNK_SIZE] = master_seed[start_index..end_index]
-            .try_into()
-            .expect("Chunk size is guaranteed to be valid");
-        let index_seed = u32::from_le_bytes(chunk);
-        let char_index = (index_seed as u64 % charset_group.len() as u64) as usize;
-        let chars: Vec<char> = charset_group.chars().collect();
-        final_password_chars.push(chars[char_index]);
-    }
-
     // 从种子创建 RNG 实例
     let mut rng = create_rng_from_seed(master_seed, &preset.rng_algorithm);
+
+    // --- (Stage C) Ensure at least one character from each charset is included (V2: Using RNG directly) ---
+    // --- (阶段 C) 保证每个字符集至少出现一次 (V2: 直接使用 RNG) ---
+    let mut final_password_chars: Vec<char> = Vec::with_capacity(preset.length);
+    for charset_group in preset.charsets.iter() {
+        let chars: Vec<char> = charset_group.chars().collect();
+        let char_index = secure_random_range_u32(&mut *rng, chars.len() as u32) as usize;
+        final_password_chars.push(chars[char_index]);
+    }
 
     // --- (阶段 D) 填充密码剩余长度 ---
     let remaining_len = preset.length - final_password_chars.len();
@@ -483,18 +463,7 @@ mod tests {
         assert_eq!(result, Err(AegixPassError::LengthTooShort(3, 4)));
     }
 
-    #[test]
-    fn test_error_on_too_many_groups() {
-        let mut preset = load_default_preset();
-        preset.charsets = vec![
-            "1".to_string(), "2".to_string(), "3".to_string(),
-            "4".to_string(), "5".to_string(), "6".to_string(),
-            "7".to_string(), "8".to_string(), "9".to_string(),
-        ];
-        preset.length = 10;
-        let result = aegixpass_generator("password", "example.com", &preset);
-        assert_eq!(result, Err(AegixPassError::TooManyCharsetGroups(9, 8)));
-    }
+
 
     #[test]
     fn test_determinism_sha3() {
