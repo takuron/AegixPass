@@ -173,26 +173,114 @@ pub fn aegixpass_generator(
     Ok(final_password_chars.into_iter().collect())
 }
 
+/// Computes a fast hash of the input data using the specified algorithm.
+// 使用指定的快哈希算法计算输入数据的哈希值。
+fn compute_fast_hash(data: &str, algorithm: &FastHashAlgorithm) -> [u8; 32] {
+    match algorithm {
+        FastHashAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            hasher.update(data.as_bytes());
+            let result = hasher.finalize();
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&result);
+            hash
+        }
+        FastHashAlgorithm::Blake3 => {
+            let result = blake3::hash(data.as_bytes());
+            *result.as_bytes()
+        }
+        FastHashAlgorithm::Sha3_256 => {
+            let mut hasher = Sha3_256::new();
+            hasher.update(data.as_bytes());
+            let result = hasher.finalize();
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&result);
+            hash
+        }
+    }
+}
+
+/// Converts a 32-byte hash to a hexadecimal string.
+// 将32字节的哈希值转换为十六进制字符串。
+fn hash_to_hex(hash: &[u8; 32]) -> String {
+    hash.iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect()
+}
+
 /// Generates a 32-byte deterministic master seed from all input information.
 // 根据所有输入信息，生成一个32字节的确定性主种子（Master Seed）。
-// TODO: V2 算法实现待补充
+// 
+// V2 算法流程：
+// 1. 使用快哈希算法计算盐值（platform_id）的哈希
+// 2. 使用快哈希算法计算原始密码的哈希
+// 3. 按照v1的方法组合字符串（将原始密码替换为快哈希后的密码的十六进制表示）
+// 4. 用这个组合字符串作为原文，快哈希处理后的盐值作为慢哈希的盐，
+//    用慢哈希算法算出32位主种子
 fn generate_master_seed(
     password_source: &str,
     distinguish_key: &str,
     preset: &Preset,
 ) -> Result<[u8; 32], AegixPassError> {
-    // TODO: 请在此处实现 V2 版本的主种子生成逻辑
-    // 可用参数：
-    // - password_source: 主密码
-    // - distinguish_key: 区分密钥
-    // - preset.fast_hash_algorithm: 快哈希算法 (FastHashAlgorithm)
-    // - preset.slow_hash_algorithm: 慢哈希算法 (SlowHashAlgorithm)
-    // - preset.version: 版本号 (应为 2)
-    // - preset.platform_id: 平台ID
-    // - preset.length: 密码长度
-    // - preset.charsets: 字符集分组
+    // --- 步骤 1: 使用快哈希算法计算盐值（platform_id）的哈希 ---
+    let fast_hashed_salt = compute_fast_hash(&preset.platform_id, &preset.fast_hash_algorithm);
     
-    unimplemented!("V2 版本的主种子生成算法尚未实现")
+    // --- 步骤 2: 使用快哈希算法计算原始密码的哈希 ---
+    let fast_hashed_password = compute_fast_hash(password_source, &preset.fast_hash_algorithm);
+    
+    // --- 步骤 3: 按照v1的方法组合字符串（将原始密码替换为快哈希后的密码的十六进制表示） ---
+    // 格式："AegixPass_V{version}:{platform_id}:{length}:{fast_hashed_password_hex}:{distinguish_key}:{charsets_json}"
+    let charsets_json = serde_json::to_string(&preset.charsets)
+        .map_err(|e| AegixPassError::PresetParseError(e.to_string()))?;
+    
+    let fast_hashed_password_hex = hash_to_hex(&fast_hashed_password);
+    
+    let input_data = format!(
+        "AegixPass_V{}:{}:{}:{}:{}:{}",
+        preset.version,
+        preset.platform_id,
+        preset.length,
+        fast_hashed_password_hex,
+        distinguish_key,
+        charsets_json
+    );
+    
+    // --- 步骤 4: 用慢哈希算法计算主种子 ---
+    // 原文：input_data（组合字符串）
+    // 盐值：fast_hashed_salt（快哈希处理后的盐值）
+    match preset.slow_hash_algorithm {
+        SlowHashAlgorithm::Argon2id => {
+            // Argon2id 参数：
+            // m_cost: 内存成本 (19456 KB = 19 MiB)
+            // t_cost: 时间成本 (2 次迭代)
+            // p_cost: 并行度 (1 个线程)
+            let params = Params::new(19456, 2, 1, Some(32))
+                .map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
+            
+            let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
+            
+            let mut output = [0u8; 32];
+            argon2
+                .hash_password_into(input_data.as_bytes(), &fast_hashed_salt, &mut output)
+                .map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
+            
+            Ok(output)
+        }
+        SlowHashAlgorithm::Scrypt => {
+            // Scrypt 参数：
+            // N: CPU/内存成本参数 (2^15 = 32768)
+            // r: 块大小 (8)
+            // p: 并行化参数 (1)
+            let params = ScryptParams::new(15, 8, 1, 32)
+                .map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
+            
+            let mut output = [0u8; 32];
+            scrypt(input_data.as_bytes(), &fast_hashed_salt, &params, &mut output)
+                .map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
+            
+            Ok(output)
+        }
+    }
 }
 
 /// Creates a usable deterministic random number generator (RNG) from the master seed and preset algorithm.
@@ -363,7 +451,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism() {
         let preset = load_default_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -372,7 +459,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_uniqueness() {
         let preset = load_default_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -381,7 +467,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_all_charsets_are_used() {
         let preset = load_default_preset();
         let password = aegixpass_generator("a-very-long-and-random-password", "a-very-long-key", &preset).unwrap();
@@ -399,7 +484,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_error_on_too_many_groups() {
         let mut preset = load_default_preset();
         preset.charsets = vec![
@@ -413,7 +497,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_sha3() {
         let preset = load_sha3_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -422,7 +505,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_argon2id() {
         let preset = load_argon2id_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
@@ -434,7 +516,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "V2 算法实现尚未完成，待实现 generate_master_seed 后启用"]
     fn test_determinism_scrypt() {
         let preset = load_scrypt_preset();
         let pass1 = aegixpass_generator("MySecretPassword123!", "example.com", &preset).unwrap();
