@@ -290,13 +290,12 @@ input_data = "AegixPass_V2:aegixpass.takuron.com:16:5e884898da28047151d0e56f8dc6
 
 ```mermaid
 flowchart TD
-    Start([开始]) --> Init[初始化 final_password_chars 数组]
+    Start([开始]) --> RNG[从 master_seed 创建 RNG 实例]
+    RNG --> Init[初始化 final_password_chars 数组]
     Init --> Loop[遍历每个字符集分组]
     
-    Loop --> Chunk[从 master_seed 提取 4 字节块]
-    Chunk --> Convert[小端序转换为 u32]
-    Convert --> Mod[取模运算选择字符索引]
-    Mod --> Select[从字符集分组选择字符]
+    Loop --> Random[使用无偏范围随机数选择字符索引]
+    Random --> Select[从字符集分组选择字符]
     Select --> Add[添加到 final_password_chars]
     Add --> More{还有更多分组?}
     More -->|是| Loop
@@ -305,18 +304,18 @@ flowchart TD
 
 **流程说明：**
 
-1. **种子分割**：将 32 字节的 `master_seed` 按 4 字节为一个块进行分割
-   - 共可分割为 8 个块（32 ÷ 4 = 8）
-   - 因此字符集分组数量最多为 8 个
+1. **提前创建 RNG**：在阶段 C 开始前，使用 `master_seed` 和 `rng_algorithm` 创建确定性随机数生成器（RNG）
+   - 这样可以在阶段 C、D、E 中共享同一个 RNG 实例
 
-2. **字符选择**：
-   - 对于第 i 个字符集分组，使用第 i 个 4 字节块
-   - 将 4 字节块按**小端序**转换为 32 位无符号整数
-   - 使用取模运算从字符集分组中选择一个字符
+2. **字符选择（使用 RNG）**：
+   - 遍历每个字符集分组
+   - 使用**无偏范围随机数**（拒绝采样法）从字符集分组中选择一个字符索引
+   - 从字符集分组中选择对应字符并添加到 `final_password_chars` 数组
 
 3. **结果**：
    - `final_password_chars` 数组包含从每个字符集分组选择的保证性字符
    - 数组长度等于字符集分组数量
+   - **不再有字符集分组数量限制**（之前为 8 个）
 
 ---
 
@@ -324,8 +323,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Start([开始]) --> RNG[从 master_seed 创建 RNG]
-    RNG --> Remaining[计算剩余长度: remaining_len = length - len(final_password_chars)]
+    Start([开始]) --> Remaining[计算剩余长度: remaining_len = length - len(final_password_chars)]
     Remaining --> Check{remaining_len > 0?}
     Check -->|否| End([完成])
     Check -->|是| Combine[合并所有字符集为一个大字符池]
@@ -339,20 +337,19 @@ flowchart TD
 
 **流程说明：**
 
-1. **创建 RNG**：使用 `master_seed` 和 `rng_algorithm` 创建确定性随机数生成器
-
-2. **计算剩余长度**：
+1. **计算剩余长度**：
    - `remaining_len = preset.length - final_password_chars.len()`
    - 需要填充的字符数量
 
-3. **合并字符集**：
+2. **合并字符集**：
    - 将所有字符集分组合并为一个大字符池
    - 例如：`"0123456789" + "abcdef..." + "ABCDEF..." + "!@#$%..."`
 
-4. **填充循环**：
+3. **填充循环**：
    - 循环 `remaining_len` 次
    - 每次使用**无偏范围随机数**从字符池中选择一个字符
    - 添加到 `final_password_chars` 数组
+   - **注意**：RNG 实例已在阶段 C 之前创建，这里直接复用
 
 **无偏范围随机数原理（拒绝采样法）：**
 
@@ -439,6 +436,7 @@ flowchart TB
     end
     
     subgraph 阶段 C: 保证字符
+        RNG[创建 RNG 实例]
         C[从每个字符集选择一个字符]
     end
     
@@ -462,7 +460,8 @@ flowchart TB
     B1 --> B2
     B2 --> B3
     
-    B3 --> C
+    B3 --> RNG
+    RNG --> C
     C --> D
     D --> E
     E --> F
@@ -480,29 +479,30 @@ flowchart TB
 | 主密码处理 | 直接使用原始密码拼接 | 先快哈希再十六进制编码 |
 | 盐值处理 | platform_id 的 SHA-256 哈希 | platform_id 的快哈希结果 |
 | 架构 | 单层哈希 | 双层哈希（快哈希预处理 + 慢哈希密钥派生） |
+| **字符抽取方式** | 使用哈希值的4字节块保底抽取（小端序转换） | **直接使用RNG随机抽取所有字符** |
+| **字符集数量限制** | 最多8个分组（32字节种子 ÷ 4字节/块） | **无限制**（只要密码长度足够） |
+| **RNG创建时机** | 阶段D（填充长度）时创建 | **阶段C（保证字符）之前创建** |
 
 ### V2 架构优势
 
 1. **安全性增强**
    - 双层哈希架构：即使慢哈希被破解，攻击者仍无法获得原始密码
    - 快哈希预处理增加了密码的熵密度
+   - **所有字符均通过RNG随机抽取**：不再依赖哈希值的固定区块，提高了随机性
 
 2. **灵活性提高**
    - 快哈希和慢哈希可独立选择
    - 支持更多算法组合
+   - **字符集分组数量无限制**：不再受8个分组的限制
 
 3. **一致性保证**
    - 所有输入参数（包括字符集顺序）都会影响最终结果
    - 相同输入始终生成相同密码
+   - **统一的RNG流**：阶段C、D、E共享同一个RNG实例，确保确定性
 
 ---
 
 ## 跨平台实现注意事项
-
-### 字节序
-
-- 种子块到 u32 的转换使用 **小端序 (Little Endian)**
-- 确保 `u32::from_le_bytes()` 在所有平台上行为一致
 
 ### 十六进制编码
 
