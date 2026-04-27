@@ -1,9 +1,9 @@
 {
   "name": "AegixPass - Default",
-  "version": 1,
-  "hashAlgorithm": "argon2id",
+  "version": 2,
+  "fastHashAlgorithm": "sha256",
+  "slowHashAlgorithm": "argon2id",
   "rngAlgorithm": "chaCha20",
-  "shuffleAlgorithm": "fisherYates",
   "length": 16,
   "platformId": "aegixpass.takuron.com",
   "charsets": [
@@ -13,4 +13,3 @@
     "!@#$%^&*_+-="
   ]
 }
-
