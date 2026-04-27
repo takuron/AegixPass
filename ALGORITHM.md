@@ -37,6 +37,50 @@ V2 版本的预设 JSON 结构如下：
 | `platformId` | string | 平台ID，作为盐值使用 |
 | `charsets` | string[] | 字符集分组数组 |
 
+### charsets 字段详解
+
+**意义：**
+- `charsets` 是一个字符串数组，每个字符串代表一个字符集分组
+- 算法保证最终密码从**每个字符集分组中至少选择一个字符**
+- 这样可以确保生成的密码满足指定的复杂度要求（如必须包含数字、小写字母、大写字母、特殊字符等）
+
+**示例：**
+```json
+"charsets": [
+  "0123456789",                    // 分组1：数字
+  "abcdefghijklmnopqrstuvwxyz",    // 分组2：小写字母
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZ",    // 分组3：大写字母
+  "!@#$%^&*_+-="                    // 分组4：特殊字符
+]
+```
+
+在这个示例中，最终密码将至少包含：
+- 1 个数字（来自分组1）
+- 1 个小写字母（来自分组2）
+- 1 个大写字母（来自分组3）
+- 1 个特殊字符（来自分组4）
+
+### charsets_json 说明
+
+**意义：**
+- `charsets_json` 是 `charsets` 数组的 **JSON 字符串表示**
+- 用于组合字符串拼接时的输入，确保字符集的顺序和内容变化都会影响最终密码
+
+**输出方法：**
+- 使用标准 JSON 序列化方法（如 serde_json::to_string）
+- 格式为 JSON 字符串数组
+
+**示例：**
+- 原始 `charsets`：
+  ```json
+  ["0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "!@#$%^&*_+-="]
+  ```
+
+- `charsets_json`（字符串表示）：
+  ```
+  ["0123456789","abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ","!@#$%^&*_+-="]
+  ```
+
 ### 算法枚举值
 
 **快哈希算法 (fastHashAlgorithm)：**
@@ -77,34 +121,104 @@ V2 版本的预设 JSON 结构如下：
 
 ---
 
+## 完整算法流程
+
+### 总览
+
+AegixPass V2 的密码生成流程分为 6 个阶段：
+
+```mermaid
+flowchart TD
+    A[阶段 A: 输入验证] --> B[阶段 B: 生成主种子]
+    B --> C[阶段 C: 保证每个字符集至少出现一次]
+    C --> D[阶段 D: 填充密码剩余长度]
+    D --> E[阶段 E: 最终整体洗牌]
+    E --> F[阶段 F: 组合并返回]
+```
+
+### 阶段 A: 输入验证
+
+```mermaid
+flowchart TD
+    Start([开始]) --> Check1{主密码或区分密钥为空?}
+    Check1 -->|是| Error1[抛出 InputEmpty 错误]
+    Check1 -->|否| Check2{密码长度 < 字符集分组数?}
+    Check2 -->|是| Error2[抛出 LengthTooShort 错误]
+    Check2 -->|否| Check3{任字符集分组为空?}
+    Check3 -->|是| Error3[抛出 EmptyCharset 错误]
+    Check3 -->|否| End([验证通过])
+    
+    style Error1 fill:#ffcccc,stroke:#ff0000
+    style Error2 fill:#ffcccc,stroke:#ff0000
+    style Error3 fill:#ffcccc,stroke:#ff0000
+```
+
+**验证内容：**
+1. 主密码 (`password_source`) 和区分密钥 (`distinguish_key`) 不能为空
+2. 密码长度 (`length`) 必须大于等于字符集分组数量（每个分组至少一个字符）
+3. 每个字符集分组不能是空字符串
+
+---
+
 ## 阶段 B: 生成主种子 (Master Seed)
 
 ### V2 算法流程
 
 主种子生成是整个算法的核心，V2 版本采用了"快哈希预处理 + 慢哈希密钥派生"的双层哈希架构。
 
-#### 步骤 1: 快哈希预处理
+```mermaid
+flowchart TD
+    Start([开始]) --> Step1[步骤 1: 快哈希预处理]
+    
+    Step1 --> Step1a[1.1 盐值预处理]
+    Step1 --> Step1b[1.2 密码预处理]
+    
+    Step1a --> SaltHash[platform_id --> fastHashAlgorithm --> fast_hashed_salt (32字节)]
+    Step1b --> PwdHash[password_source --> fastHashAlgorithm --> fast_hashed_password (32字节)]
+    PwdHash --> PwdHex[转换为十六进制字符串 --> fast_hashed_password_hex (64字符)]
+    
+    SaltHash --> Step2[步骤 2: 组合字符串拼接]
+    PwdHex --> Step2
+    
+    Step2 --> Format[按格式拼接: AegixPass_V{version}:{platform_id}:{length}:{fast_hashed_password_hex}:{distinguish_key}:{charsets_json}]
+    Format --> InputData[生成 input_data]
+    
+    InputData --> Step3[步骤 3: 慢哈希密钥派生]
+    
+    Step3 --> AlgoSelect{选择慢哈希算法}
+    
+    AlgoSelect -->|argon2id| Argon2[使用 Argon2id 算法]
+    AlgoSelect -->|scrypt| Scrypt[使用 Scrypt 算法]
+    
+    Argon2 --> Argon2Params[参数: m_cost=19456, t_cost=2, p_cost=1]
+    Argon2Params --> Argon2Hash[原文: input_data, 盐值: fast_hashed_salt]
+    Argon2Hash --> Seed1[生成 master_seed (32字节)]
+    
+    Scrypt --> ScryptParams[参数: N=32768, r=8, p=1]
+    ScryptParams --> ScryptHash[原文: input_data, 盐值: fast_hashed_salt]
+    ScryptHash --> Seed2[生成 master_seed (32字节)]
+    
+    Seed1 --> End([返回 master_seed])
+    Seed2 --> End
+```
+
+### 步骤 1: 快哈希预处理
 
 使用 `fastHashAlgorithm` 对以下两个输入进行预处理：
 
 **1.1 盐值预处理 (平台ID)**
-```
-fast_hashed_salt = fast_hash(platform_id, fastHashAlgorithm)
-```
 - 输入：`platform_id` 字符串
-- 输出：32 字节哈希值
+- 处理：使用快哈希算法计算哈希
+- 输出：32 字节哈希值 (`fast_hashed_salt`)
 - 用途：作为慢哈希算法的盐值
 
 **1.2 密码预处理 (主密码)**
-```
-fast_hashed_password = fast_hash(password_source, fastHashAlgorithm)
-fast_hashed_password_hex = hex_encode(fast_hashed_password)
-```
 - 输入：`password_source` 字符串
-- 输出：32 字节哈希值，然后转换为 64 个字符的十六进制字符串
+- 处理：使用快哈希算法计算哈希，然后转换为十六进制字符串
+- 输出：64 个字符的十六进制字符串 (`fast_hashed_password_hex`)
 - 用途：替换原始密码，用于组合字符串的拼接
 
-#### 步骤 2: 组合字符串拼接
+### 步骤 2: 组合字符串拼接
 
 按照固定格式拼接所有输入参数：
 
@@ -132,17 +246,13 @@ input_data = "AegixPass_V{version}:{platform_id}:{length}:{fast_hashed_password_
 input_data = "AegixPass_V2:aegixpass.takuron.com:16:5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8:example.com:[\"0123456789\",\"abcdefghijklmnopqrstuvwxyz\",\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"!@#$%^&*_+-=\"]"
 ```
 
-#### 步骤 3: 慢哈希密钥派生
+### 步骤 3: 慢哈希密钥派生
 
 使用 `slowHashAlgorithm` 进行内存困难型密钥派生：
 
-```
-master_seed = slow_hash(input_data, fast_hashed_salt, slowHashAlgorithm)
-```
-
-- 原文：`input_data`（组合字符串）
-- 盐值：`fast_hashed_salt`（快哈希预处理后的盐值）
-- 输出：32 字节确定性主种子
+- **原文**：`input_data`（组合字符串）
+- **盐值**：`fast_hashed_salt`（快哈希预处理后的盐值）
+- **输出**：32 字节确定性主种子 (`master_seed`)
 
 ### 慢哈希算法参数
 
@@ -174,199 +284,188 @@ master_seed = slow_hash(input_data, fast_hashed_salt, slowHashAlgorithm)
 
 这些参数是社区推荐的交互式登录安全基准。
 
-### 伪代码实现
+---
 
+## 阶段 C: 保证每个字符集至少出现一次
+
+```mermaid
+flowchart TD
+    Start([开始]) --> Init[初始化 final_password_chars 数组]
+    Init --> Loop[遍历每个字符集分组]
+    
+    Loop --> Chunk[从 master_seed 提取 4 字节块]
+    Chunk --> Convert[小端序转换为 u32]
+    Convert --> Mod[取模运算选择字符索引]
+    Mod --> Select[从字符集分组选择字符]
+    Select --> Add[添加到 final_password_chars]
+    Add --> More{还有更多分组?}
+    More -->|是| Loop
+    More -->|否| End([完成])
 ```
-FUNCTION generate_master_seed(password_source, distinguish_key, preset) RETURNS [u8; 32]
-    // --- 步骤 1: 快哈希预处理 ---
-    
-    // 1.1 盐值预处理
-    fast_hashed_salt = compute_fast_hash(preset.platform_id, preset.fast_hash_algorithm)
-    
-    // 1.2 密码预处理
-    fast_hashed_password = compute_fast_hash(password_source, preset.fast_hash_algorithm)
-    fast_hashed_password_hex = hash_to_hex(fast_hashed_password)
-    
-    // --- 步骤 2: 组合字符串拼接 ---
-    charsets_json = to_json_string(preset.charsets)
-    
-    input_data = FORMAT(
-        "AegixPass_V{}:{}:{}:{}:{}:{}",
-        preset.version,
-        preset.platform_id,
-        preset.length,
-        fast_hashed_password_hex,
-        distinguish_key,
-        charsets_json
-    )
-    
-    // --- 步骤 3: 慢哈希密钥派生 ---
-    SELECT preset.slow_hash_algorithm
-        CASE "argon2id"
-            params = {
-                m_cost: 19456,
-                t_cost: 2,
-                p_cost: 1,
-                output_len: 32,
-                version: 0x13,
-                algorithm: Argon2id
-            }
-            RETURN argon2id_hash(input_data, fast_hashed_salt, params)
-            
-        CASE "scrypt"
-            params = {
-                N: 32768,
-                r: 8,
-                p: 1,
-                output_len: 32
-            }
-            RETURN scrypt_hash(input_data, fast_hashed_salt, params)
-    END SELECT
-END FUNCTION
 
-// 快哈希辅助函数
-FUNCTION compute_fast_hash(data, algorithm) RETURNS [u8; 32]
-    SELECT algorithm
-        CASE "sha256"
-            RETURN SHA256(data.as_bytes())
-        CASE "blake3"
-            RETURN BLAKE3(data.as_bytes())
-        CASE "sha3_256"
-            RETURN SHA3_256(data.as_bytes())
-    END SELECT
-END FUNCTION
+**流程说明：**
 
-// 哈希值转十六进制字符串
-FUNCTION hash_to_hex(hash) RETURNS String
-    result = ""
-    FOR EACH byte IN hash
-        result = result + FORMAT("{:02x}", byte)
-    END FOR
-    RETURN result
-END FUNCTION
+1. **种子分割**：将 32 字节的 `master_seed` 按 4 字节为一个块进行分割
+   - 共可分割为 8 个块（32 ÷ 4 = 8）
+   - 因此字符集分组数量最多为 8 个
+
+2. **字符选择**：
+   - 对于第 i 个字符集分组，使用第 i 个 4 字节块
+   - 将 4 字节块按**小端序**转换为 32 位无符号整数
+   - 使用取模运算从字符集分组中选择一个字符
+
+3. **结果**：
+   - `final_password_chars` 数组包含从每个字符集分组选择的保证性字符
+   - 数组长度等于字符集分组数量
+
+---
+
+## 阶段 D: 填充密码剩余长度
+
+```mermaid
+flowchart TD
+    Start([开始]) --> RNG[从 master_seed 创建 RNG]
+    RNG --> Remaining[计算剩余长度: remaining_len = length - len(final_password_chars)]
+    Remaining --> Check{remaining_len > 0?}
+    Check -->|否| End([完成])
+    Check -->|是| Combine[合并所有字符集为一个大字符池]
+    Combine --> FillLoop[循环 remaining_len 次]
+    FillLoop --> Random[使用无偏范围随机数选择字符]
+    Random --> Add[添加到 final_password_chars]
+    Add --> More{还有剩余?}
+    More -->|是| FillLoop
+    More -->|否| End
+```
+
+**流程说明：**
+
+1. **创建 RNG**：使用 `master_seed` 和 `rng_algorithm` 创建确定性随机数生成器
+
+2. **计算剩余长度**：
+   - `remaining_len = preset.length - final_password_chars.len()`
+   - 需要填充的字符数量
+
+3. **合并字符集**：
+   - 将所有字符集分组合并为一个大字符池
+   - 例如：`"0123456789" + "abcdef..." + "ABCDEF..." + "!@#$%..."`
+
+4. **填充循环**：
+   - 循环 `remaining_len` 次
+   - 每次使用**无偏范围随机数**从字符池中选择一个字符
+   - 添加到 `final_password_chars` 数组
+
+**无偏范围随机数原理（拒绝采样法）：**
+
+```mermaid
+flowchart TD
+    Start([开始]) --> Range[range = max]
+    Range --> Zone[zone = u32::MAX - (u32::MAX % range)]
+    Zone --> Loop[循环]
+    Loop --> Gen[生成随机数 v]
+    Gen --> Check{v < zone?}
+    Check -->|否| Loop
+    Check -->|是| Return[返回 v % range]
+    Return --> End([结束])
+```
+
+- 简单取模运算会导致分布偏差
+- 拒绝采样法通过只使用无偏区域来确保每个值被选中的概率完全相等
+
+---
+
+## 阶段 E: 最终整体洗牌
+
+```mermaid
+flowchart TD
+    Start([开始]) --> N[n = len(final_password_chars)]
+    N --> Loop[i 从 n-1 递减到 1]
+    Loop --> Random[生成 [0, i] 范围内的随机索引 j]
+    Random --> Swap[交换 final_password_chars[i] 和 final_password_chars[j]]
+    Swap --> More{i > 1?}
+    More -->|是| Loop
+    More -->|否| End([完成])
+```
+
+**算法：Fisher-Yates 洗牌（从后向前遍历）**
+
+**流程说明：**
+
+1. **从后向前遍历**：
+   - 从最后一个元素开始，向前遍历到第二个元素
+   - 确保每个位置的元素都有平等的机会被交换到任何位置
+
+2. **随机索引选择**：
+   - 对于位置 i，生成 [0, i] 范围内的随机索引 j
+   - 使用无偏范围随机数确保公平性
+
+3. **交换元素**：
+   - 交换位置 i 和 j 的元素
+
+**目的**：
+- 消除阶段 C 中保证性字符的位置可预测性
+- 确保最终密码中字符的位置完全随机
+
+---
+
+## 阶段 F: 组合并返回
+
+```mermaid
+flowchart TD
+    Start([开始]) --> Combine[将 final_password_chars 数组组合为字符串]
+    Combine --> Return[返回最终密码字符串]
+    Return --> End([结束])
 ```
 
 ---
 
-## 完整算法流程
+## 完整流程总结
 
-### 总览
-
-AegixPass V2 的密码生成流程分为 6 个阶段：
-
-1. **阶段 A**：输入验证
-2. **阶段 B**：生成主种子
-3. **阶段 C**：保证每个字符集至少出现一次
-4. **阶段 D**：填充密码剩余长度
-5. **阶段 E**：最终整体洗牌
-6. **阶段 F**：组合并返回
-
-### 核心伪代码
-
-```
-FUNCTION aegixpass_generator(password_source, distinguish_key, preset) RETURNS String
-    // --- 阶段 A：输入验证 ---
-    IF password_source IS EMPTY OR distinguish_key IS EMPTY THEN
-        THROW Error("InputEmpty")
-    END IF
+```mermaid
+flowchart TB
+    subgraph 输入
+        PWD[password_source]
+        DK[distinguish_key]
+        PRESET[preset]
+    end
     
-    IF preset.length < LENGTH(preset.charsets) THEN
-        THROW Error("LengthTooShort")
-    END IF
+    subgraph 阶段 A: 输入验证
+        A[验证输入有效性]
+    end
     
-    FOR EACH charset IN preset.charsets
-        IF charset IS EMPTY THEN
-            THROW Error("EmptyCharset")
-        END IF
-    END FOR
+    subgraph 阶段 B: 生成主种子
+        B1[快哈希预处理]
+        B2[组合字符串拼接]
+        B3[慢哈希密钥派生]
+    end
     
-    // --- 阶段 B：生成主种子 ---
-    master_seed = CALL generate_master_seed(password_source, distinguish_key, preset)
+    subgraph 阶段 C: 保证字符
+        C[从每个字符集选择一个字符]
+    end
     
-    // --- 阶段 A 补充验证 ---
-    max_groups = LENGTH(master_seed) / 4  // 每个分组需要4字节
-    IF LENGTH(preset.charsets) > max_groups THEN
-        THROW Error("TooManyCharsetGroups")
-    END IF
+    subgraph 阶段 D: 填充长度
+        D[使用 RNG 填充剩余长度]
+    end
     
-    // --- 阶段 C：保证每个字符集至少出现一次 ---
-    final_password_chars = EMPTY ARRAY
-    CHUNK_SIZE = 4
+    subgraph 阶段 E: 洗牌
+        E[Fisher-Yates 洗牌]
+    end
     
-    FOR EACH i, charset_group IN preset.charsets WITH INDEX
-        start_index = i * CHUNK_SIZE
-        end_index = start_index + CHUNK_SIZE
-        chunk = master_seed[start_index:end_index]
-        
-        // 小端序转换为 u32
-        index_seed = u32::from_le_bytes(chunk)
-        
-        // 使用取模运算选择字符
-        char_index = index_seed MOD LENGTH(charset_group)
-        selected_char = charset_group[char_index]
-        
-        ADD selected_char TO final_password_chars
-    END FOR
+    subgraph 阶段 F: 返回
+        F[组合为字符串并返回]
+    end
     
-    // --- 阶段 D：填充密码剩余长度 ---
-    rng = create_rng_from_seed(master_seed, preset.rng_algorithm)
-    remaining_len = preset.length - LENGTH(final_password_chars)
+    PWD --> A
+    DK --> A
+    PRESET --> A
     
-    IF remaining_len > 0 THEN
-        // 合并所有字符集
-        combined_charset = CONCATENATE ALL preset.charsets
-        
-        FOR i FROM 0 TO remaining_len - 1
-            // 使用无偏范围随机数选择字符
-            j = secure_random_range_u32(rng, LENGTH(combined_charset))
-            selected_char = combined_charset[j]
-            ADD selected_char TO final_password_chars
-        END FOR
-    END IF
+    A --> B1
+    B1 --> B2
+    B2 --> B3
     
-    // --- 阶段 E：最终整体洗牌 (Fisher-Yates) ---
-    n = LENGTH(final_password_chars)
-    FOR i FROM n-1 DOWN TO 1
-        // 生成 [0, i] 范围内的随机索引
-        j = secure_random_range_u32(rng, i+1)
-        // 交换位置 i 和 j 的字符
-        SWAP final_password_chars[i] AND final_password_chars[j]
-    END FOR
-    
-    // --- 阶段 F：组合并返回 ---
-    RETURN CONVERT_ARRAY_TO_STRING(final_password_chars)
-END FUNCTION
-```
-
-### 辅助函数
-
-#### 创建 RNG 实例
-
-```
-FUNCTION create_rng_from_seed(seed, rng_algorithm) RETURNS RNG
-    SELECT rng_algorithm
-        CASE "chaCha20"
-            RETURN ChaCha20Rng::from_seed(seed)
-        CASE "hc128"
-            RETURN Hc128Rng::from_seed(seed)
-    END SELECT
-END FUNCTION
-```
-
-#### 无偏范围随机数生成器
-
-```
-FUNCTION secure_random_range_u32(rng, max) RETURNS u32
-    range = max
-    zone = u32::MAX - (u32::MAX % range)
-    
-    LOOP
-        v = rng.next_u32()
-        IF v < zone THEN
-            RETURN v % range
-        END IF
-    END LOOP
-END FUNCTION
+    B3 --> C
+    C --> D
+    D --> E
+    E --> F
 ```
 
 ---
@@ -413,7 +512,7 @@ END FUNCTION
 
 ### JSON 序列化
 
-- 字符集的 JSON 表示必须与 `serde_json` 的输出一致
+- 字符集的 JSON 表示必须与标准 JSON 序列化输出一致
 - 注意字符串中的特殊字符转义
 
 ### RNG 初始化
