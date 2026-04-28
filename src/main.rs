@@ -59,7 +59,7 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
 
     // 2. 检查 version 字段。
     match json_value.get("version").and_then(|v| v.as_u64()) {
-        Some(1) => {
+        Some(2) => {
             // 版本正确，现在可以安全地将 Value 反序列化为 Preset 结构体。
             // 这样做比重新从字符串解析更高效。
             let preset: Preset = serde_json::from_value(json_value)
@@ -70,9 +70,9 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
             Ok(password)
         }
         Some(version) => {
-            // 如果版本号存在但不是 1，则返回错误。
+            // 如果版本号存在但不是 2，则返回错误。
             Err(format!(
-                "Unsupported config file version: {}. This program only supports version 1.",
+                "Unsupported config file version: {}. This program only supports version 2.",
                 version
             ).into())
         }

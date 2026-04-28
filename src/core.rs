@@ -61,6 +61,8 @@ pub enum AegixPassError {
     LengthTooShort(usize, usize),
     #[error("All charset groups must contain at least one character.")]
     EmptyCharset,
+    #[error("Unsupported preset version: {0}. AegixPass only supports version 2.")]
+    UnsupportedVersion(u32),
     #[error("Failed to parse the preset JSON: {0}")]
     PresetParseError(String),
     #[error("Argon2 hashing failed: {0}")]
@@ -101,6 +103,9 @@ pub fn aegixpass_generator(
     // --- (阶段 A) 输入验证 (部分) ---
     if password_source.is_empty() || distinguish_key.is_empty() {
         return Err(AegixPassError::InputEmpty);
+    }
+    if preset.version != 2 {
+        return Err(AegixPassError::UnsupportedVersion(preset.version));
     }
     if preset.length < preset.charsets.len() {
         return Err(AegixPassError::LengthTooShort(
@@ -461,6 +466,14 @@ mod tests {
         preset.length = 3;
         let result = aegixpass_generator("password", "example.com", &preset);
         assert_eq!(result, Err(AegixPassError::LengthTooShort(3, 4)));
+    }
+
+    #[test]
+    fn test_error_on_unsupported_version() {
+        let mut preset = load_default_preset();
+        preset.version = 1;
+        let result = aegixpass_generator("password", "example.com", &preset);
+        assert_eq!(result, Err(AegixPassError::UnsupportedVersion(1)));
     }
 
 
