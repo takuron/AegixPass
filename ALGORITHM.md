@@ -1,34 +1,18 @@
-# AegixPass 算法核心设计
+# AegixPass 算法核心设计（V2）
 
-AegixPass 是一种确定性密码生成算法，其输出只依赖于输入的主密码、区分密钥和预设配置，不使用任何外部随机源，因此只要输入相同，输出密码总是相同的。算法设计采用强力的单向哈希（如 SHA-256、Blake3）处理所有输入，以保证输出不可逆；即使攻击者仅知生成的密码和预设配置，也无法逆推出主密码。
+本文档描述 AegixPass V2 的确定性密码生成算法。所有文本输入与文件内容均按 UTF-8 处理；相同输入、相同预设和相同实现版本必须生成相同输出。
 
-其主要特点和设计原则如下：
+## 1. 预设结构
 
-- **确定性 (Deterministic)**：算法不依赖任何外部或硬件随机源。所有的“随机”操作都源自于一个由您输入内容唯一确定的“种子”，确保结果 100% 可复现。
-- **不可逆性 (Irreversible)**：通过强大的单向加密哈希函数（如 SHA-256, Blake3）来处理输入。即使攻击者获得了最终生成的密码和所用的预设配置，也绝对无法反向推导出您的主密码。
-- **复杂度保证 (Complexity Guarantee)**：算法确保最终生成的密码中，至少包含一个来自每个指定字符集（charsets）的字符。
-- **抗碰撞性 (Collision Resistance)**：主密码、区分密钥或预设配置中任何一个微小的变化，都会通过哈希雪崩效应，导致最终生成的密码发生巨大改变。
-
-## 算法核心输入
-
-算法的运作依赖于以下三个核心输入：
-
-### 主密码 (`password_source`)
-用户持有的核心秘密，程序永不存储。
-
-### 区分密钥 (`distinguish_key`)
-用于为不同服务（如网站域名或应用名称）生成不同密码的变量，作为区分生成结果的盐值。
-
-### 预设 (`preset`)
-一个 JSON 对象，定义了密码生成的所有参数。其结构如下：
+V2 预设 JSON 示例：
 
 ```json
 {
   "name": "AegixPass - Default",
-  "version": 1,
-  "hashAlgorithm": "argon2id",
+  "version": 2,
+  "fastHashAlgorithm": "sha256",
+  "slowHashAlgorithm": "argon2id",
   "rngAlgorithm": "chaCha20",
-  "shuffleAlgorithm": "fisherYates",
   "length": 16,
   "platformId": "aegixpass.takuron.com",
   "charsets": [
@@ -40,78 +24,254 @@ AegixPass 是一种确定性密码生成算法，其输出只依赖于输入的�
 }
 ```
 
-- `length`: 密码总长度。
-- `version`: 算法的版本。
-- `charsets`: 一个字符串数组，定义了密码应包含的字符分组。例如，数字、小写字母、大写字母和符号。
-- `hashAlgorithm`: 用于生成主种子的哈希算法，如 `sha256`, `blake3`, `sha3_256`, `argon2id`, `scrypt`。
-- `rngAlgorithm`: 确定性随机数生成器算法，目前实现为 `chaCha20`。
-- `shuffleAlgorithm`: 洗牌算法，固定为 `fisherYates`。
-- `platformId`: 平台ID，作为一个额外可以变动的盐值用于算法使用者做区分。
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | string | 预设名称，仅用于展示或识别。 |
+| `version` | number | 算法版本号；V2 固定为 `2`。 |
+| `fastHashAlgorithm` | string | 快哈希算法，用于预处理 `platformId` 和 `password_source`。 |
+| `slowHashAlgorithm` | string | 慢哈希/密钥派生算法，用于生成 32 字节主种子。 |
+| `rngAlgorithm` | string | 确定性随机序列算法，用于从主种子生成字符选择序列。 |
+| `length` | number | 最终密码长度，按 Unicode 标量值字符数计算。 |
+| `platformId` | string | 平台 ID；参与慢哈希输入，同时经快哈希后作为慢哈希盐值。 |
+| `charsets` | string[] | 字符集分组；最终密码保证每个分组至少出现 1 个字符。 |
 
-## 详细算法流程
+## 2. 算法实现等级
 
-密码的生成过程严格遵循以下几个关键阶段：
+为保证跨平台兼容性，V2 定义“必选实现”和“可选实现”。
 
-### 阶段 A: 输入验证
+### 2.1 必选实现
 
-在开始计算前，程序会进行严格的输入检查，以避免产生不安全或无效的结果。
+所有兼容 V2 的实现都应支持以下算法：
 
-- **非空验证**：确保主密码和区分密钥均不为空。
-- **长度验证**：确保请求的密码长度 (`length`) 必须大于或等于字符集分组的数量 (`charsets.length`)。这是因为后续步骤需要为每个字符集分组至少选择一个字符。
-- **字符集验证**：确保每个字符集分组内都至少包含一个字符。
+| 类别 | 值 | 说明 |
+| --- | --- | --- |
+| 快哈希 | `sha256` | SHA-256，必选快哈希实现。 |
+| 快哈希 | `sha3_256` | SHA3-256，必选快哈希实现。 |
+| 慢哈希 | `argon2id` | Argon2id，必选慢哈希实现。 |
+| 随机序列 | `chaCha20` | ChaCha20，必选确定性随机序列实现。 |
 
-### 阶段 B: 生成主种子 (Master Seed)
+### 2.2 可选实现
 
-这是整个确定性算法的基石。一个 32 字节的主种子是后续所有伪随机操作的唯一来源。
+以下算法可以由实现方按需支持。若不支持，应在解析预设或执行算法前返回明确错误，而不是静默回退到其他算法。
 
-1. **拼接输入数据**：将所有影响密码生成的参数和用户输入拼接成一个唯一的、格式固定的长字符串。
-    - 格式: `"AegixPass_V{version}:{platform_id}:{length}:{password_source}:{distinguish_key}:{charsets_json}"`
-    - 示例:
-      ```
-      AegixPass_V1:aegixpass.takuron.com:16:MySecretPassword123!:example.com:["0123456789","abc...","ABC...","!@#..."]
-      ```
-    - 这种设计确保了预设中的任何一个参数（甚至是 `charsets` 的顺序）发生变化，都会生成一个完全不同的种子。
-2. **哈希计算**：根据 hashAlgorithm 的类型，使用不同的方法处理上一步的输入数据：
-    - **如果使用快哈希** (sha256, blake3, sha3_256): 直接对上一步拼接好的 UTF-8 编码字符串进行哈希计算，得到 32 字节的主种子。
-    - **如果使用慢哈希** (argon2id, scrypt): 慢哈希是内存困难型函数，需要额外的盐（Salt）和计算参数来增加破解难度。 a. 生成确定性盐：为了保证整个流程的确定性，盐值由 platformId 通过 SHA-256 哈希生成：salt = sha256(platformId)。 b. 执行密钥派生： * 对于 argon2id：使用 Argon2id 算法，结合预设的参数（内存成本: 19 MiB, 迭代次数: 2, 并行度: 1），处理输入数据和盐，派生出 32 字节的主种子。 * 对于 scrypt：使用 Scrypt 算法，结合预设的参数（N=2^15, r=8, p=1），处理输入数据和盐，派生出 32 字节的主种子。
-3. **获取种子**：将哈希结果作为 32 字节的主种子。
+| 类别 | 值 | 说明 |
+| --- | --- | --- |
+| 快哈希 | `blake3` | 可选快哈希实现。 |
+| 慢哈希 | `scrypt` | 可选慢哈希实现。 |
+| 随机序列 | `hc128` | 可选确定性随机序列实现。 |
 
-### 阶段 C: 保证每个字符集至少出现一次 (字符集保证)
+## 3. 输入验证
 
-为了满足现代密码的复杂度要求，算法会确定性地从每个 `charsets` 分组中挑选一个字符，放入最终的密码中。
+生成密码前必须验证：
 
-1. **分割种子**：将 32 字节的主种子按顺序分割成多个 4 字节（32位无符号整数）的块。
-2. **选择字符**：遍历 `charsets` 数组，对于第 i 个字符集分组：
-    - 取出主种子中的第 i 个 4 字节块。
-    - 将这个块解释为一个无符号 32 位整数（小端序）。
-    - 使用这个整数对当前字符集的长度进行取模运算 (`%`)，得到一个索引。
-    - 将该索引对应的字符添加到初始密码数组中。
+1. `password_source` 不能为空。
+2. `distinguish_key` 不能为空。
+3. `version` 必须为 `2`。
+4. `length >= charsets.length`，否则无法保证每个分组至少出现 1 个字符。
+5. `charsets` 中每个字符串都不能为空。
 
-### 阶段 D: 填充密码剩余长度
+建议实现额外验证：`platformId` 非空、`length` 设置合理上限、字符集总字符数不超过随机范围函数可处理的上限。
 
-此时，密码数组中已经包含了满足基本复杂度的字符，接下来需要用更多“随机”字符填充至用户指定的 `length`。
+## 4. 主流程概览
 
-1. **创建确定性 RNG**：使用整个 32 字节主种子来初始化一个确定性的随机数生成器（ChaCha20）。
-    - 为了保证跨平台（如 Rust 和 JavaScript）实现的一致性，RNG 的初始化参数被严格固定。例如，在使用 ChaCha20 时，nonce 固定为一个 12 字节的全零数组。
+```mermaid
+flowchart TD
+    A[输入验证] --> B[生成 master_seed]
+    B --> C[用 master_seed 创建 RNG]
+    C --> D[每个字符集分组选 1 个保证字符]
+    D --> E[从合并字符池填充剩余长度]
+    E --> F[Fisher-Yates 洗牌]
+    F --> G[组合并返回密码]
+```
 
-2. **合并字符集**：将 `charsets` 数组中的所有字符合并成一个大的字符池。
+算法分为 6 个阶段：
 
-3. **填充字符**：循环填充剩余长度的每一个位置：
-    - 从 RNG 中获取一个随机数。
-    - 为了保证公平性，这里使用了一个无偏的范围随机数生成逻辑 (`secure_random_range_u32`)。它通过“拒绝采样”方法避免了简单取模运算带来的偏差，确保大字符池中的每个字符被选中的概率完全相等。
-    - 将从字符池中选出的字符添加到密码数组中。
+| 阶段 | 名称 | 目的 |
+| --- | --- | --- |
+| A | 输入验证 | 拒绝无法生成合法密码的输入。 |
+| B | 生成主种子 | 将所有影响因素压缩为 32 字节 `master_seed`。 |
+| C | 保证字符 | 从每个字符集分组至少抽取 1 个字符。 |
+| D | 填充长度 | 从所有字符集合并池中抽取剩余字符。 |
+| E | 洗牌 | 打散保证字符的位置，避免位置可预测。 |
+| F | 返回 | 将字符数组组合为最终密码字符串。 |
 
-### 阶段 E: 最终整体洗牌
+## 5. 阶段 B：生成主种子
 
-为了消除阶段 C 中引入的、保证性字符位置的任何可预测性，需要对整个密码数组进行最后一次确定性的洗牌。
+主种子生成是 V2 的核心：先用快哈希预处理关键输入，再用慢哈希生成固定长度种子。
 
-1. **使用同一 RNG 流**：继续使用阶段 D 创建的 RNG 实例（或其字节流）进行操作，确保洗牌操作本身也是完全确定和可复现的。
-2. **Fisher-Yates 洗牌**：从后向前遍历密码数组，对于每个位置 `i`，使用 RNG 生成一个 `[0, i]` 范围内的随机索引 `j`，然后交换位置 `i` 和 `j` 的字符。同样，这里也会使用无偏的范围随机数生成逻辑。
+### 5.1 快哈希预处理
 
-### 阶段 F: 组合并返回
+对两个输入分别执行 `fastHashAlgorithm`：
 
-将最终洗牌后的字符数组组合成一个字符串，并返回给用户。
+```text
+fast_hashed_salt = FastHash(platformId)
+fast_hashed_password = FastHash(password_source)
+fast_hashed_password_hex = LowerHex(fast_hashed_password)
+```
 
----
+说明：
 
-通过以上步骤，AegixPass 算法确保了在任何兼容的实现上，只要输入完全一致，输出的密码也必然完全相同，同时保证了密码的强度和安全性。
+- `fast_hashed_salt` 是 32 字节二进制值。
+- `fast_hashed_password_hex` 是 64 个字符的小写十六进制字符串。
+- 十六进制编码必须使用小写字母，每个字节格式为两位，例如 `{:02x}`。
+
+### 5.2 偏移值 / 盐值定义
+
+本算法中“慢哈希的偏移值”指慢哈希所使用的 salt/offset 输入。V2 明确定义为：
+
+```text
+slow_hash_offset = slow_hash_salt = fast_hashed_salt = FastHash(platformId)
+```
+
+也就是说：
+
+1. 先读取预设中的原始 `platformId` 字符串。
+2. 使用 `fastHashAlgorithm` 对 `platformId` 的 UTF-8 字节进行快哈希。
+3. 得到的 32 字节结果直接作为慢哈希算法的盐值/偏移值。
+4. 不使用原始 `platformId` 作为慢哈希盐值，也不固定使用 SHA-256；使用当前预设指定的 `fastHashAlgorithm`。
+
+注意：原始 `platformId` 仍会进入 `input_data`，因此它同时影响慢哈希原文和慢哈希盐值/偏移值。
+
+### 5.3 组合慢哈希原文
+
+将输入组合为固定格式字符串：
+
+```text
+input_data = "AegixPass_V{version}:{platformId}:{length}:{fast_hashed_password_hex}:{distinguish_key}:{charsets_json}"
+```
+
+其中：
+
+| 片段 | 内容 |
+| --- | --- |
+| `{version}` | 数字版本号，V2 为 `2`。 |
+| `{platformId}` | 原始平台 ID。 |
+| `{length}` | 最终密码长度。 |
+| `{fast_hashed_password_hex}` | 主密码快哈希结果的小写十六进制字符串。 |
+| `{distinguish_key}` | 用户提供的区分密钥。 |
+| `{charsets_json}` | `charsets` 的标准 JSON 字符串表示。 |
+
+`charsets_json` 必须由标准 JSON 序列化得到。例如：
+
+```text
+["0123456789","abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ","!@#$%^&*_+-="]
+```
+
+### 5.4 慢哈希派生
+
+使用 `slowHashAlgorithm` 生成 32 字节 `master_seed`：
+
+```text
+master_seed = SlowHash(
+  input = UTF8(input_data),
+  salt_or_offset = fast_hashed_salt,
+  output_len = 32
+)
+```
+
+#### Argon2id 参数（必选实现）
+
+| 参数 | 值 | 说明 |
+| --- | --- | --- |
+| `algorithm` | Argon2id | Argon2id 模式。 |
+| `version` | 0x13 | Argon2 v1.3。 |
+| `m_cost` | 19456 | 内存成本，单位 KiB，约 19 MiB。 |
+| `t_cost` | 2 | 迭代次数。 |
+| `p_cost` | 1 | 并行度。 |
+| `output_len` | 32 | 输出 32 字节。 |
+
+#### Scrypt 参数（可选实现）
+
+| 参数 | 值 | 说明 |
+| --- | --- | --- |
+| `N` | 32768 | CPU/内存成本参数，即 `2^15`。 |
+| `r` | 8 | 块大小。 |
+| `p` | 1 | 并行化参数。 |
+| `output_len` | 32 | 输出 32 字节。 |
+
+## 6. 阶段 C：保证每个字符集至少出现一次
+
+使用 `master_seed` 创建预设指定的确定性 RNG。随后按 `charsets` 数组顺序遍历每个分组：
+
+1. 将当前字符集字符串按 Unicode 标量值拆分为字符数组。
+2. 使用无偏范围随机数生成 `[0, chars.len())` 范围内的索引。
+3. 取对应字符加入 `final_password_chars`。
+
+这一阶段保证最终密码至少包含每个字符集分组中的 1 个字符。
+
+## 7. 阶段 D：填充剩余长度
+
+若 `final_password_chars.len() < length`：
+
+1. 按 `charsets` 原始顺序拼接所有字符集，形成合并字符池。
+2. 循环抽取字符，直到长度达到 `length`。
+3. 每次抽取都使用同一个 RNG 实例和无偏范围随机数。
+
+合并字符池中的重复字符会提高该字符被抽中的权重。这是当前算法的确定性行为，实现方不应擅自去重。
+
+## 8. 阶段 E：最终整体洗牌
+
+使用同一个 RNG 实例执行 Fisher-Yates 洗牌：
+
+```text
+for i from len(final_password_chars) - 1 down to 1:
+    j = RandomRange(0, i)
+    swap(final_password_chars[i], final_password_chars[j])
+```
+
+这里的 `RandomRange(0, i)` 表示生成闭区间 `[0, i]` 的无偏随机索引。洗牌的目的，是避免阶段 C 中的保证字符固定出现在密码前部。
+
+## 9. 无偏范围随机数
+
+范围随机数必须使用拒绝采样，避免简单取模导致的分布偏差。当前参考实现基于 `u32`：
+
+```text
+range = max
+zone = u32::MAX - (u32::MAX % range)
+loop:
+    v = rng.next_u32()
+    if v < zone:
+        return v % range
+```
+
+调用方必须保证 `max > 0`。
+
+## 10. 跨平台实现注意事项
+
+- 文件和字符串输入使用 UTF-8。
+- 字符索引基于 Unicode 标量值，而不是字节偏移。
+- 快哈希结果转十六进制时使用小写字母。
+- `charsets_json` 使用标准 JSON 序列化输出，不添加额外空格。
+- RNG 从 32 字节 `master_seed` 初始化，不引入随机 nonce 或系统随机数。
+- 阶段 C、D、E 必须共享同一个 RNG 实例，不能分别重新初始化。
+
+## 11. 安全性说明
+
+AegixPass V2 具有以下安全目标：
+
+- **确定性**：相同输入始终生成相同密码，无需保存派生密码。
+- **抗离线猜测成本**：Argon2id/Scrypt 增加对候选主密码的验证成本。
+- **参数绑定**：`platformId`、`distinguish_key`、`length`、`charsets` 及算法选择都会影响最终结果。
+- **位置不可预测**：保证字符经过最终洗牌后不固定在前部。
+- **无偏抽样**：字符选择和洗牌索引使用拒绝采样，避免取模偏差。
+
+同时需要注意：
+
+- 快哈希不会增加弱主密码本身的熵；安全性仍主要依赖用户主密码强度和慢哈希成本。
+- `platformId` 通常不是秘密，它作为盐值/偏移值用于域分离，不应被视作密钥。
+- 当前 `input_data` 使用分隔符拼接，简单清晰但不是最强的结构化编码方式；未来版本可考虑长度前缀、JSON canonical form 或 CBOR 以消除字段边界歧义。
+- 输出密码长度和字符集会限制最终可搜索空间；过短密码或过小字符集会降低抗猜测能力。
+
+## 12. V2 相对 V1 的变化
+
+V2 不再保留 V1 的 CLI 行为和配置字段。主要变化如下：
+
+| 项目 | V1 | V2 |
+| --- | --- | --- |
+| 版本号 | `1` | `2` |
+| 哈希配置 | 单一 `hashAlgorithm` | `fastHashAlgorithm` + `slowHashAlgorithm` |
+| 洗牌配置 | 暴露 `shuffleAlgorithm` | 内部固定 Fisher-Yates，不暴露配置 |
+| 主密码输入 | 原始密码直接参与拼接 | 主密码先快哈希，再以十六进制参与拼接 |
+| 慢哈希盐值/偏移值 | 固定或旧式盐值处理 | `FastHash(platformId)` |
+| 保证字符 | 旧式固定块抽取 | 统一 RNG 抽取 |
+| RNG 使用 | 后置或分段使用 | 阶段 C、D、E 共享同一个 RNG |
