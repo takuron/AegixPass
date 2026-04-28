@@ -23,14 +23,21 @@ use scrypt::{scrypt, Params as ScryptParams};
 // --- 1. Define aegixPass JSON data structures and related enums ---
 // --- 1. 定义 aegixPass 的 JSON 数据结构和相关枚举 ---
 
-/// Defines the hash algorithm used for password generation.
-// 定义密码生成所使用的哈希算法。
+/// Defines the fast hash algorithm used for quick password generation.
+// 定义用于快速密码生成的快哈希算法。
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum HashAlgorithm {
+pub enum FastHashAlgorithm {
     Sha256,
     Blake3,
     Sha3_256,
+}
+
+/// Defines the slow (memory-hard) hash algorithm used for enhanced security.
+// 定义用于增强安全性的慢（内存困难型）哈希算法。
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SlowHashAlgorithm {
     Argon2id,
     Scrypt,
 }
@@ -42,15 +49,6 @@ pub enum HashAlgorithm {
 pub enum RngAlgorithm {
     ChaCha20,
     Hc128
-}
-
-/// Defines the algorithm used for shuffling the password characters.
-// 定义密码洗牌所使用的算法。
-#[derive(Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum ShuffleAlgorithm {
-    FisherYates, // Fisher-Yates is the algorithm used by the standard library's `slice::shuffle`.
-    // Fisher-Yates 是标准库 `slice::shuffle` 使用的算法。
 }
 
 /// Defines all possible errors that can occur, using thiserror for more user-friendly error messages.
@@ -65,11 +63,9 @@ pub enum AegixPassError {
     EmptyCharset,
     #[error("Failed to parse the preset JSON: {0}")]
     PresetParseError(String),
-    #[error("The number of charset groups ({0}) is too large; this algorithm supports a maximum of {1} groups.")]
-    TooManyCharsetGroups(usize, usize),
     #[error("Argon2 hashing failed: {0}")]
     Argon2Error(String),
-    #[error("Scrypt hashing failed: {0}")] // <-- 新增 Scrypt 错误
+    #[error("Scrypt hashing failed: {0}")]
     ScryptError(String),
 }
 
@@ -79,12 +75,12 @@ pub enum AegixPassError {
 pub struct Preset {
     pub name: String,
     pub version: u32,
-    #[serde(rename = "hashAlgorithm")]
-    pub hash_algorithm: HashAlgorithm,
+    #[serde(rename = "fastHashAlgorithm")]
+    pub fast_hash_algorithm: FastHashAlgorithm,
+    #[serde(rename = "slowHashAlgorithm")]
+    pub slow_hash_algorithm: SlowHashAlgorithm,
     #[serde(rename = "rngAlgorithm")]
     pub rng_algorithm: RngAlgorithm,
-    #[serde(rename = "shuffleAlgorithm")]
-    pub shuffle_algorithm: ShuffleAlgorithm,
     pub length: usize,
     #[serde(rename = "platformId")]
     pub platform_id: String,
@@ -120,35 +116,17 @@ pub fn aegixpass_generator(
     // --- (阶段 B) 生成核心种子 ---
     let master_seed = generate_master_seed(password_source, distinguish_key, preset)?;
 
-    // --- (Stage A) Input Validation (Supplemental) ---
-    // --- (阶段 A) 输入验证 (补充) ---
-    const CHUNK_SIZE: usize = 4; // Number of seed bytes allocated for each charset.
-    // 为每个字符集分配的种子字节数
-    let max_groups: usize = master_seed.len() / CHUNK_SIZE;
-    if preset.charsets.len() > max_groups {
-        return Err(AegixPassError::TooManyCharsetGroups(
-            preset.charsets.len(),
-            max_groups,
-        ));
-    }
-
-    // --- (Stage C) Ensure at least one character from each charset is included (Enhanced Security Version) ---
-    // --- (阶段 C) 保证每个字符集至少出现一次 (安全增强版) ---
-    let mut final_password_chars: Vec<char> = Vec::with_capacity(preset.length);
-    for (i, charset_group) in preset.charsets.iter().enumerate() {
-        let start_index = i * CHUNK_SIZE;
-        let end_index = start_index + CHUNK_SIZE;
-        let chunk: [u8; CHUNK_SIZE] = master_seed[start_index..end_index]
-            .try_into()
-            .expect("Chunk size is guaranteed to be valid");
-        let index_seed = u32::from_le_bytes(chunk);
-        let char_index = (index_seed as u64 % charset_group.len() as u64) as usize;
-        let chars: Vec<char> = charset_group.chars().collect();
-        final_password_chars.push(chars[char_index]);
-    }
-
     // 从种子创建 RNG 实例
     let mut rng = create_rng_from_seed(master_seed, &preset.rng_algorithm);
+
+    // --- (Stage C) Ensure at least one character from each charset is included (V2: Using RNG directly) ---
+    // --- (阶段 C) 保证每个字符集至少出现一次 (V2: 直接使用 RNG) ---
+    let mut final_password_chars: Vec<char> = Vec::with_capacity(preset.length);
+    for charset_group in preset.charsets.iter() {
+        let chars: Vec<char> = charset_group.chars().collect();
+        let char_index = secure_random_range_u32(&mut *rng, chars.len() as u32) as usize;
+        final_password_chars.push(chars[char_index]);
+    }
 
     // --- (阶段 D) 填充密码剩余长度 ---
     let remaining_len = preset.length - final_password_chars.len();
@@ -175,70 +153,112 @@ pub fn aegixpass_generator(
     Ok(final_password_chars.into_iter().collect())
 }
 
+/// Computes a fast hash of the input data using the specified algorithm.
+// 使用指定的快哈希算法计算输入数据的哈希值。
+fn compute_fast_hash(data: &str, algorithm: &FastHashAlgorithm) -> [u8; 32] {
+    match algorithm {
+        FastHashAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            hasher.update(data.as_bytes());
+            let result = hasher.finalize();
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&result);
+            hash
+        }
+        FastHashAlgorithm::Blake3 => {
+            let result = blake3::hash(data.as_bytes());
+            *result.as_bytes()
+        }
+        FastHashAlgorithm::Sha3_256 => {
+            let mut hasher = Sha3_256::new();
+            hasher.update(data.as_bytes());
+            let result = hasher.finalize();
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&result);
+            hash
+        }
+    }
+}
+
+/// Converts a 32-byte hash to a hexadecimal string.
+// 将32字节的哈希值转换为十六进制字符串。
+fn hash_to_hex(hash: &[u8; 32]) -> String {
+    hash.iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect()
+}
+
 /// Generates a 32-byte deterministic master seed from all input information.
 // 根据所有输入信息，生成一个32字节的确定性主种子（Master Seed）。
+// 
+// V2 算法流程：
+// 1. 使用快哈希算法计算盐值（platform_id）的哈希
+// 2. 使用快哈希算法计算原始密码的哈希
+// 3. 按照v1的方法组合字符串（将原始密码替换为快哈希后的密码的十六进制表示）
+// 4. 用这个组合字符串作为原文，快哈希处理后的盐值作为慢哈希的盐，
+//    用慢哈希算法算出32位主种子
 fn generate_master_seed(
     password_source: &str,
     distinguish_key: &str,
     preset: &Preset,
 ) -> Result<[u8; 32], AegixPassError> {
+    // --- 步骤 1: 使用快哈希算法计算盐值（platform_id）的哈希 ---
+    let fast_hashed_salt = compute_fast_hash(&preset.platform_id, &preset.fast_hash_algorithm);
+    
+    // --- 步骤 2: 使用快哈希算法计算原始密码的哈希 ---
+    let fast_hashed_password = compute_fast_hash(password_source, &preset.fast_hash_algorithm);
+    
+    // --- 步骤 3: 按照v1的方法组合字符串（将原始密码替换为快哈希后的密码的十六进制表示） ---
+    // 格式："AegixPass_V{version}:{platform_id}:{length}:{fast_hashed_password_hex}:{distinguish_key}:{charsets_json}"
+    let charsets_json = serde_json::to_string(&preset.charsets)
+        .map_err(|e| AegixPassError::PresetParseError(e.to_string()))?;
+    
+    let fast_hashed_password_hex = hash_to_hex(&fast_hashed_password);
+    
     let input_data = format!(
         "AegixPass_V{}:{}:{}:{}:{}:{}",
         preset.version,
         preset.platform_id,
         preset.length,
-        password_source,
+        fast_hashed_password_hex,
         distinguish_key,
-        serde_json::to_string(&preset.charsets).unwrap_or_default()
+        charsets_json
     );
-
-    match preset.hash_algorithm {
-        HashAlgorithm::Sha256 => Ok(Sha256::digest(input_data.as_bytes()).into()),
-        HashAlgorithm::Blake3 => Ok(blake3::hash(input_data.as_bytes()).into()),
-        HashAlgorithm::Sha3_256 => Ok(Sha3_256::digest(input_data.as_bytes()).into()),
-        HashAlgorithm::Argon2id => {
-            // Argon2 需要一个盐。这里我们使用platformId
-            let salt: [u8; 32] = Sha256::digest(preset.platform_id.as_bytes()).into();
-
-            // 设置 Argon2 参数。这些参数在安全性和性能之间取得了平衡。
-            // m_cost (内存成本): 19456 KB = 19 MiB
-            // t_cost (时间成本): 2 次迭代
-            // p_cost (并行度): 1 个线程
-            let params = Params::new(19456, 2, 1, Some(32)).map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
-
-            // 创建 Argon2 实例
-            let argon2 = Argon2::new(
-                Argon2Algorithm::Argon2id,
-                Argon2Version::V0x13,
-                params,
-            );
-
-            let mut output_key_material = [0u8; 32]; // 我们需要一个32字节的种子
-            argon2.hash_password_into(
-                input_data.as_bytes(),
-                &salt,
-                &mut output_key_material,
-            ).map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
-
-            Ok(output_key_material)
+    
+    // --- 步骤 4: 用慢哈希算法计算主种子 ---
+    // 原文：input_data（组合字符串）
+    // 盐值：fast_hashed_salt（快哈希处理后的盐值）
+    match preset.slow_hash_algorithm {
+        SlowHashAlgorithm::Argon2id => {
+            // Argon2id 参数：
+            // m_cost: 内存成本 (19456 KB = 19 MiB)
+            // t_cost: 时间成本 (2 次迭代)
+            // p_cost: 并行度 (1 个线程)
+            let params = Params::new(19456, 2, 1, Some(32))
+                .map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
+            
+            let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
+            
+            let mut output = [0u8; 32];
+            argon2
+                .hash_password_into(input_data.as_bytes(), &fast_hashed_salt, &mut output)
+                .map_err(|e| AegixPassError::Argon2Error(e.to_string()))?;
+            
+            Ok(output)
         }
-        HashAlgorithm::Scrypt => { // <-- 新增 Scrypt 处理逻辑
-            // 同样，我们使用platformId作为盐
-            let salt: [u8; 32] = Sha256::digest(preset.platform_id.as_bytes()).into();
-
-            // 设置 Scrypt 参数。这些参数是 scrypt 社区推荐的“交互式”登录的安全基准。
-            // N=2^15, r=8, p=1
-            let params = ScryptParams::new(15, 8, 1, 32).map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
-
-            let mut output_key_material = [0u8; 32]; // 我们需要一个32字节的种子
-            scrypt(
-                input_data.as_bytes(),
-                &salt,
-                &params,
-                &mut output_key_material,
-            ).map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
-
-            Ok(output_key_material)
+        SlowHashAlgorithm::Scrypt => {
+            // Scrypt 参数：
+            // N: CPU/内存成本参数 (2^15 = 32768)
+            // r: 块大小 (8)
+            // p: 并行化参数 (1)
+            let params = ScryptParams::new(15, 8, 1, 32)
+                .map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
+            
+            let mut output = [0u8; 32];
+            scrypt(input_data.as_bytes(), &fast_hashed_salt, &params, &mut output)
+                .map_err(|e| AegixPassError::ScryptError(e.to_string()))?;
+            
+            Ok(output)
         }
     }
 }
@@ -275,10 +295,10 @@ mod tests {
         let json_preset = r#"
         {
           "name": "AegixPass - Sha256",
-          "version": 1,
-          "hashAlgorithm": "sha256",
+          "version": 2,
+          "fastHashAlgorithm": "sha256",
+          "slowHashAlgorithm": "argon2id",
           "rngAlgorithm": "chaCha20",
-          "shuffleAlgorithm": "fisherYates",
           "length": 16,
           "platformId": "aegixpass.takuron.com",
           "charsets": [
@@ -296,10 +316,10 @@ mod tests {
         let json_preset = r#"
         {
           "name": "AegixPass - Sha3",
-          "version": 1,
-          "hashAlgorithm": "sha3_256",
+          "version": 2,
+          "fastHashAlgorithm": "sha3_256",
+          "slowHashAlgorithm": "argon2id",
           "rngAlgorithm": "hc128",
-          "shuffleAlgorithm": "fisherYates",
           "length": 16,
           "platformId": "aegixpass.takuron.com",
           "charsets": [
@@ -317,10 +337,10 @@ mod tests {
         let json_preset = r#"
         {
           "name": "AegixPass - Default",
-          "version": 1,
-          "hashAlgorithm": "argon2id",
+          "version": 2,
+          "fastHashAlgorithm": "sha256",
+          "slowHashAlgorithm": "argon2id",
           "rngAlgorithm": "chaCha20",
-          "shuffleAlgorithm": "fisherYates",
           "length": 16,
           "platformId": "aegixpass.takuron.com",
           "charsets": [
@@ -338,10 +358,10 @@ mod tests {
         let json_preset = r#"
         {
           "name": "AegixPass - Scrypt",
-          "version": 1,
-          "hashAlgorithm": "scrypt",
+          "version": 2,
+          "fastHashAlgorithm": "blake3",
+          "slowHashAlgorithm": "scrypt",
           "rngAlgorithm": "chaCha20",
-          "shuffleAlgorithm": "fisherYates",
           "length": 20,
           "platformId": "aegixpass.takuron.com",
           "charsets": [
@@ -353,6 +373,61 @@ mod tests {
         }
         "#;
         serde_json::from_str(json_preset).expect("The Scrypt preset JSON in the test is invalid")
+    }
+
+    #[test]
+    fn test_preset_deserialization() {
+        let preset = load_default_preset();
+        assert_eq!(preset.name, "AegixPass - Sha256");
+        assert_eq!(preset.version, 2);
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Sha256);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Argon2id);
+        assert_eq!(preset.rng_algorithm, RngAlgorithm::ChaCha20);
+        assert_eq!(preset.length, 16);
+        assert_eq!(preset.platform_id, "aegixpass.takuron.com");
+        assert_eq!(preset.charsets.len(), 4);
+    }
+
+    #[test]
+    fn test_preset_deserialization_sha3() {
+        let preset = load_sha3_preset();
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Sha3_256);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Argon2id);
+        assert_eq!(preset.rng_algorithm, RngAlgorithm::Hc128);
+    }
+
+    #[test]
+    fn test_preset_deserialization_scrypt() {
+        let preset = load_scrypt_preset();
+        assert_eq!(preset.fast_hash_algorithm, FastHashAlgorithm::Blake3);
+        assert_eq!(preset.slow_hash_algorithm, SlowHashAlgorithm::Scrypt);
+    }
+
+    #[test]
+    fn test_enum_deserialization() {
+        // 测试 FastHashAlgorithm 枚举
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""sha256""#),
+            Ok(FastHashAlgorithm::Sha256)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""blake3""#),
+            Ok(FastHashAlgorithm::Blake3)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<FastHashAlgorithm>(r#""sha3_256""#),
+            Ok(FastHashAlgorithm::Sha3_256)
+        ));
+
+        // 测试 SlowHashAlgorithm 枚举
+        assert!(matches!(
+            serde_json::from_str::<SlowHashAlgorithm>(r#""argon2id""#),
+            Ok(SlowHashAlgorithm::Argon2id)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<SlowHashAlgorithm>(r#""scrypt""#),
+            Ok(SlowHashAlgorithm::Scrypt)
+        ));
     }
 
     #[test]
@@ -388,18 +463,7 @@ mod tests {
         assert_eq!(result, Err(AegixPassError::LengthTooShort(3, 4)));
     }
 
-    #[test]
-    fn test_error_on_too_many_groups() {
-        let mut preset = load_default_preset();
-        preset.charsets = vec![
-            "1".to_string(), "2".to_string(), "3".to_string(),
-            "4".to_string(), "5".to_string(), "6".to_string(),
-            "7".to_string(), "8".to_string(), "9".to_string(),
-        ];
-        preset.length = 10;
-        let result = aegixpass_generator("password", "example.com", &preset);
-        assert_eq!(result, Err(AegixPassError::TooManyCharsetGroups(9, 8)));
-    }
+
 
     #[test]
     fn test_determinism_sha3() {
